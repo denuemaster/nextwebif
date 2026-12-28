@@ -6,6 +6,9 @@ package app
 
 import (
 	"bufio"
+	"crypto/tls"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,6 +84,7 @@ func (s *Server) detectWebUIs() []webUI {
 	streamPorts[relay.port] = true // the softcam's stream relay is no web UI
 	relay.mu.Unlock()
 
+ports:
 	for _, lp := range ports {
 		if seen[lp.port] || own[lp.port] {
 			continue
@@ -110,12 +114,21 @@ func (s *Server) detectWebUIs() []webUI {
 			}
 			ui := webUI{ID: k.prefix + "-" + strconv.Itoa(lp.port), Name: k.name, Port: lp.port, Scheme: "http", Path: k.path, Process: lp.proc}
 			if k.prefix == "oscam" || k.prefix == "ncam" {
-				cfg := camWebif(k.prefix)
-				if cfg.port != 0 && cfg.port != lp.port {
-					break // a client/reader port of the softcam, not its web UI
-				}
-				if cfg.https {
+				// a softcam listens on many ports (cs378x, newcamd, cccam,
+				// dvbapi, stream relay …); only its [webif] httpport is a web UI
+				cfg := camWebifFor(lp.pid, k.prefix)
+				switch {
+				case cfg.found && cfg.port != lp.port:
+					continue ports
+				case cfg.found && cfg.https:
 					ui.Scheme = "https"
+				case !cfg.found:
+					// config not found: ask the port whether it speaks HTTP
+					scheme := probeHTTP(lp.port)
+					if scheme == "" {
+						continue ports
+					}
+					ui.Scheme = scheme
 				}
 			}
 			out = append(out, ui)
@@ -191,12 +204,66 @@ func (s *Server) openWebifPorts() map[int]string {
 type camConf struct {
 	port  int
 	https bool
+	found bool // a config file with a [webif] httpport was read
 }
 
 // camWebif reads httpport from the [webif] section of oscam.conf/ncam.conf.
 // A leading "+" means HTTPS.
+var camDefaultDirs = []string{"/etc/tuxbox/config", "/var/tuxbox/config", "/usr/keys", "/var/keys"}
+
 func camWebif(name string) camConf {
-	return camWebifIn([]string{"/etc/tuxbox/config", "/etc/tuxbox/config/" + name, "/var/tuxbox/config", "/usr/keys", "/etc/" + name, "/var/keys"}, name)
+	dirs := append([]string{}, camDefaultDirs...)
+	dirs = append(dirs, "/etc/tuxbox/config/"+name, "/etc/"+name)
+	return camWebifIn(dirs, name)
+}
+
+// camWebifFor prefers the config directory the running softcam was started
+// with (-c / --config-dir), then the usual places.
+func camWebifFor(pid, name string) camConf {
+	var dirs []string
+	if b, err := os.ReadFile("/proc/" + pid + "/cmdline"); err == nil {
+		args := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+		for i, a := range args {
+			switch {
+			case (a == "-c" || a == "--config-dir") && i+1 < len(args):
+				dirs = append(dirs, args[i+1])
+			case strings.HasPrefix(a, "--config-dir="):
+				dirs = append(dirs, strings.TrimPrefix(a, "--config-dir="))
+			case strings.HasPrefix(a, "-c") && len(a) > 2:
+				dirs = append(dirs, a[2:])
+			}
+		}
+		// binaries like oscam-emu keep their config in a folder of that name
+		if len(args) > 0 {
+			bin := filepath.Base(args[0])
+			dirs = append(dirs, "/etc/tuxbox/config/"+bin)
+		}
+	}
+	dirs = append(dirs, camDefaultDirs...)
+	dirs = append(dirs, "/etc/tuxbox/config/"+name, "/etc/"+name)
+	return camWebifIn(dirs, name)
+}
+
+// probeHTTP checks whether a local port answers HTTP or HTTPS.
+func probeHTTP(port int) string {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	// TLS first: some HTTPS servers also answer plain requests with an error
+	d := &net.Dialer{Timeout: time.Second}
+	if c, err := tls.DialWithDialer(d, "tcp", addr, &tls.Config{InsecureSkipVerify: true}); err == nil {
+		c.Close()
+		return "https"
+	}
+	if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+		io.WriteString(c, "GET / HTTP/1.0\r\n\r\n")
+		b := make([]byte, 5)
+		n, _ := io.ReadFull(c, b)
+		c.Close()
+		if n == 5 && string(b) == "HTTP/" {
+			return "http"
+		}
+	}
+	return ""
 }
 
 func (c camConf) String() string { return strconv.Itoa(c.port) }
@@ -228,6 +295,8 @@ func camWebifIn(dirs []string, name string) camConf {
 			c.port, _ = strconv.Atoi(v)
 		}
 		f.Close()
+		// a config without httpport has no web interface (oscam default)
+		c.found = true
 		return c
 	}
 	return camConf{}
@@ -236,6 +305,7 @@ func camWebifIn(dirs []string, name string) camConf {
 type listenPort struct {
 	port int
 	proc string
+	pid  string
 }
 
 // listeningPorts maps listening TCP sockets to the processes owning them.
@@ -296,7 +366,7 @@ func listeningPorts() []listenPort {
 				b, _ := os.ReadFile("/proc/" + pid + "/comm")
 				comm = strings.TrimSpace(string(b))
 			}
-			out = append(out, listenPort{port: port, proc: comm})
+			out = append(out, listenPort{port: port, proc: comm, pid: pid})
 			delete(inodes, ino)
 		}
 	}

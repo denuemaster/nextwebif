@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.8.1
+- „Auf der Box": OSCam/NCam no longer show their reader/protocol ports (cs378x, newcamd, cccam, dvbapi …) as web interfaces. The config is read from the directory the softcam was started with (`-c`), and if none is found, only ports that really answer HTTP/HTTPS are linked
+
 ## 0.8.0
 - **Multilingual interface**: Deutsch, English, Türkçe, Nederlands, Français, Italiano, Español, Polski. Einstellungen → Sprache: automatic (browser language) or a fixed language for all devices; dates and weekdays follow the language. Translations other than German were made by machine – improvements welcome (`web/src/lib/i18n/*.json`, the German text is the key)
 
